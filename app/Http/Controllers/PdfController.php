@@ -6,6 +6,11 @@ use Barryvdh\DomPDF\Facade\Pdf;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Storage;
+use setasign\Fpdi\Fpdi;
+use setasign\Fpdi\PdfParser\StreamReader;
+
+require_once app_path('Support/fpdf_compat.php');
 
 class PdfController extends Controller
 {
@@ -32,6 +37,27 @@ class PdfController extends Controller
         abort_if($request->user()->role === 'maker' && $vp->maker_id !== $request->user()->id, 403);
 
         $lines = DB::table('vp_lines')->where('vp_id', $id)->orderBy('id')->get();
+        $attachments = DB::table('vp_attachments')->where('vp_id', $id)->orderBy('id')->get();
+        $pdfAttachments = $attachments->filter(function ($attachment): bool {
+            return strtolower(pathinfo($attachment->filename, PATHINFO_EXTENSION)) === 'pdf'
+                && is_file(Storage::disk('local')->path($attachment->stored_name));
+        });
+
+        $attachmentPages = $attachments
+            ->reject(fn ($attachment) => $pdfAttachments->contains('id', $attachment->id))
+            ->map(function ($attachment): array {
+            $path = Storage::disk('local')->path($attachment->stored_name);
+            $extension = strtolower(pathinfo($attachment->filename, PATHINFO_EXTENSION));
+            $isImage = is_file($path) && in_array($extension, ['jpg', 'jpeg', 'png'], true);
+
+            return [
+                'filename' => $attachment->filename,
+                'is_image' => $isImage,
+                'image' => $isImage
+                    ? 'data:image/'.($extension === 'jpg' ? 'jpeg' : $extension).';base64,'.base64_encode((string) file_get_contents($path))
+                    : null,
+            ];
+        });
         $isDraft = ! in_array($vp->status, ['DISETUJUI', 'DICETAK', 'SELESAI'], true);
 
         DB::table('audit_log')->insert([
@@ -51,8 +77,40 @@ class PdfController extends Controller
             ? 'data:image/png;base64,'.base64_encode((string) file_get_contents($logoPath))
             : null;
 
-        return Pdf::loadView('pdf.vp', compact('vp', 'lines', 'isDraft', 'logo'))
+        $voucherPdf = Pdf::loadView('pdf.vp', compact('vp', 'lines', 'isDraft', 'logo', 'attachmentPages'))
             ->setPaper('a4', 'portrait')
-            ->stream($filename);
+            ->output();
+
+        $merger = new Fpdi();
+        $this->appendPdf($merger, StreamReader::createByString($voucherPdf));
+
+        foreach ($pdfAttachments as $attachment) {
+            $this->appendPdf($merger, Storage::disk('local')->path($attachment->stored_name));
+        }
+
+        $response = response($merger->Output('S'), 200, [
+            'Content-Type' => 'application/pdf',
+            'Content-Disposition' => 'inline; filename="'.$filename.'"',
+        ]);
+
+        $response->headers->set(
+            'Link',
+            '<' . asset('favicon.png?v=1') . '>; rel="icon"; type="image/png"'
+        );
+
+        return $response;
+    }
+
+    /** @param string|StreamReader $source */
+    private function appendPdf(Fpdi $merger, string|StreamReader $source): void
+    {
+        $pages = $merger->setSourceFile($source);
+
+        for ($page = 1; $page <= $pages; $page++) {
+            $template = $merger->importPage($page);
+            $size = $merger->getTemplateSize($template);
+            $merger->AddPage($size['orientation'], [$size['width'], $size['height']]);
+            $merger->useTemplate($template);
+        }
     }
 }
